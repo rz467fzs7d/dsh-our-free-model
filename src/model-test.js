@@ -122,7 +122,7 @@ export function modelAvailability(id, snapshot, listed = false, { bunAvailable }
   const bunDetail = typeof measured?.detail === 'string' && measured.detail.startsWith(BUN_MISSING_DETAIL_PREFIX)
   const transportReady = bunDetail && (bunAvailable === undefined ? findBunExecutable() !== undefined : bunAvailable !== false)
   return {
-    availabilitySource: measured === manual && manual ? 'manual'
+    availabilitySource: measured === manual && manual ? (measured.source === 'auto' ? 'probe' : 'manual')
       : measured?.source === 'passive' ? 'passive'
         : listed ? 'listing' : 'probe',
     ...(bunDetail && !transportReady ? { availabilityState: 'transport-unavailable' } : {}),

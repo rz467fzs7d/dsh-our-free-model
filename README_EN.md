@@ -187,7 +187,7 @@ Settings → Our Free Model, thirteen pages:
 
 | Page | Purpose |
 | :--- | :--- |
-| Free models | Free-lane roster; the tank level is the share of reachable models |
+| Free models | Free-lane roster, independent availability checks, and a verified-only picker filter |
 | Routing | Fallback chain editor |
 | Token savers | Compaction switches (including Headroom), two prompt families, five local answers (suggestion mode checks only the last user message), savings stats |
 | EAC models | EAC authorisation and models; the level is pool load |

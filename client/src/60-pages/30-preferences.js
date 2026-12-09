@@ -15,6 +15,10 @@
           h(Switch, { checked: settings.hideFreeModels === true, disabled: busy, label: t('pref.hideFreeModels'), onChange: () => onApply({ hideFreeModels: settings.hideFreeModels !== true }) }),
           h(Switch, { checked: settings.hideEacModels === true, disabled: busy, label: t('pref.hideEacModels'), onChange: () => onApply({ hideEacModels: settings.hideEacModels !== true }) }),
           h(EffectBadge, { t, kind: 'live' })),
+        h('div', { className: 'ofm_row', style: { gap: 20 } },
+          h(Switch, { checked: settings.onlyAvailableFreeModels === true, disabled: busy, label: t('pref.onlyAvailableFreeModels'), onChange: () => onApply({ onlyAvailableFreeModels: settings.onlyAvailableFreeModels !== true }) }),
+          h(EffectBadge, { t, kind: 'live' }),
+          h('span', { className: 'ofm_note' }, t('pref.onlyAvailableFreeModelsHint'))),
         /* 视觉特效开关原先在导航右上角；它只影响本机观感，属于「插件设置」
            而不是页面导航，放到这里和其余开关排在一起。 */
         toggleEffects === undefined ? null : h('div', { className: 'ofm_row', style: { gap: 20 } },
@@ -27,6 +31,11 @@
           h(EffectBadge, { t, kind: 'nextCycle' }),
           h(EffectBadge, { t, kind: 'nextRequest' }),
           h(Button, { kind: 'primary', disabled: busy, onClick: () => onApply({ probeIntervalMinutes: draft.probeIntervalMinutes, defaultMaxTokens: draft.defaultMaxTokens }) }, t('forward.apply'))),
+        h('div', { className: 'ofm_row' },
+          field(t('pref.availabilityCheckInterval'), h('input', { className: 'ofm_input', type: 'number', min: 0, max: 1440, style: { maxWidth: 100 }, value: draft?.availabilityCheckMinutes ?? 0, onChange: e => setDraft(c => ({ ...c, availabilityCheckMinutes: Number(e.target.value) || 0 })) })),
+          h(EffectBadge, { t, kind: 'nextCycle' }),
+          h(Button, { kind: 'primary', disabled: busy, onClick: () => onApply({ availabilityCheckMinutes: draft.availabilityCheckMinutes }) }, t('forward.apply')),
+          h('span', { className: 'ofm_note' }, t('pref.availabilityCheckHint'))),
         h('div', { className: 'ofm_row', style: { gap: 8 } },
           h('span', { className: 'ofm_pill' }, `${t('pref.egress')}: ${summary.egress?.ip ?? '—'}${summary.egress?.country ? ` (${summary.egress.country})` : ''}`),
           h('span', { className: 'ofm_pill' }, `${t('pref.probedAt')}: ${ago(summary.probedAt, t.locale)}`)))

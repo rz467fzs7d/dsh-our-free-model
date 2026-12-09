@@ -71,6 +71,8 @@ const suites = [
   ['picks-ui', 'picks-ui-test.mjs', []],
   ['stat-bucket-ui', 'stat-bucket-ui-test.mjs', []],
   ['free-pool', 'free-pool-test.mjs', []],
+  ['free-availability', 'free-availability-test.mjs', []],
+  ['free-availability-host', 'free-availability-host-test.mjs', []],
   ['canonical-json', 'canonical-json-test.mjs', []],
   ['updater', 'updater-test.mjs', []],
   ['update-cadence', 'update-cadence-test.mjs', []],

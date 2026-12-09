@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { FreeModelAdapter, ROUTE_MAIN, ROUTE_REGION, accountChannelCatalog } from '../adapter.js'
 import { buildCatalog, buildEacCatalog, buildKiloCatalog, catalogFamilyKeys, freeListingRows, isEacEntry, isKiloEntry, parseListing, reviveKiloCatalog } from '../catalog.js'
 import { buildAggregateCatalog, isAggregateEntry } from '../aggregate.js'
@@ -8,7 +9,7 @@ import { JsonStore, SETTINGS_INITIAL, STATS_INITIAL, STATS_VERSION, buildModelVi
 import { STATE, detectEgress, probeCatalog } from '../probe.js'
 import { CODE, UpstreamError, getJson } from '../http.js'
 import { runModelTest, modelAvailability } from '../model-test.js'
-import { DEFAULT_LEVEL } from '../effort.js'
+import { DEFAULT_LEVEL, effortsFor } from '../effort.js'
 import { fetchSealedListing } from '../eac.js'
 import { fetchKiloListing } from '../kilo.js'
 import { sessionForConversation } from '../upstream.js'
@@ -19,6 +20,18 @@ const FALLBACK_CATALOG = buildCatalog([
   'deepseek-v4.1-flash-free', 'glm-5.3-flash-free', 'mimo-v2.6-flash-free',
   'nemotron-3.5-lightning-free', 'nemotron-3.5-super-vl-free', 'flint-40b-free',
 ])
+
+function freeModelCheckLane(entry) {
+  if (!entry.channel) return 'anonymous'
+  if (isKiloEntry(entry) || (entry.channel === 'extension' && entry.extensionId === 'kilo-free')) return 'kilo'
+  return null
+}
+const checkFailureStates = {
+  [CODE.quota]: STATE.throttled,
+  [CODE.exhausted]: STATE.throttled,
+  [CODE.region]: STATE.regionBlocked,
+  [CODE.laneLocked]: STATE.unavailable,
+}
 
 /**
  * The free lane's quota breaker default (issue #708/#767): the upstream counts
@@ -100,6 +113,7 @@ export function createModelRuntime({
   subscriptionRuntime,
   accountChannelRuntime,
   extensionRuntime = null,
+  waitForAvailabilityCheck = signal => delay(5000, undefined, { signal, ref: false }),
 }) {
   let catalog = materializeCatalog(catalogStore.get().entries ?? [])
   // Keep directory capability rows across restarts, while accepting the bare
@@ -265,7 +279,7 @@ export function createModelRuntime({
       return
     }
     const code = error?.code
-    if (code === CODE.quota) {
+    if (code === CODE.quota || code === CODE.exhausted) {
       const retryAt = Date.now() + laneWindowFor(error?.providerRetryAfterMs)
       setLaneState('quota', { retryAt, message: String(error?.message ?? 'free usage limit reached').slice(0, 300) })
       recordPassiveResult(entry.id, STATE.throttled)
@@ -298,8 +312,7 @@ export function createModelRuntime({
     freeLaneGate: laneGate,
     onFreeLaneOutcome: noteFreeLaneOutcome,
     onRegionBlocked: modelId => { if (!disposed) recordPassiveResult(modelId, STATE.regionBlocked) },
-    // Automatic probing is disabled by owner policy: a region refusal from a
-    // real turn stays a turn failure and never fires a background probe.
+    // A real turn records its own verdict without starting a check round.
   })
 
   // 手动强制刷新不能借用一个因限流而跳过探测的普通刷新。
@@ -307,9 +320,7 @@ export function createModelRuntime({
   let catalogRefreshForced = false
   let catalogRefreshProbed = false
   async function refreshCatalog(opts) {
-    // Automatic probing is disabled by owner policy: `probe` defaults to false
-    // and every automatic caller passes false. Only an explicit user action (the
-    // reprobe button or an explicit caller) asks for `probe: true`.
+    // Listing refreshes are independent of the opt-in inference checks.
     const { probe = false, force = false, report = false, throttleListing = false } = opts ?? {}
     // 管理接口按需取本轮结果，其他调用仍返回模型数组。
     const result = value => report ? value : value.catalog
@@ -451,12 +462,12 @@ export function createModelRuntime({
   let probeRoundGeneration = 0
   let probeBackoffUntil = 0
   /**
-   * One probe, one model — never a round.
+   * A manual reprobe checks one model.
    *
    * Before 2.8.1 a manual reprobe pinged every free model (concurrency 2), and
    * the upstream counts those the same as real turns: one button press spent
    * the lane's whole per-IP window (issue #708). Since then availability is
-   * learned passively from real traffic, and the only probe left is this one:
+   * learned from real traffic and from explicit checks. The manual button tests
    * the model the caller names, or the pinned head of the roster. The quota
    * breaker refuses the probe while a window is open — checking again cannot
    * change the answer, only spend the exit's next window sooner.
@@ -547,7 +558,7 @@ export function createModelRuntime({
   }
 
   const latestTests = new Map()
-  async function testModel(id, effort = DEFAULT_LEVEL, { signal } = {}) {
+  async function testModel(id, effort = DEFAULT_LEVEL, { signal, automatic = false } = {}) {
     if (disposed) throw new UpstreamError('Model runtime stopped', CODE.aborted)
     if (settings.get().enabled === false) throw new UpstreamError('Inference is paused', CODE.client)
     const entry = catalog.find(candidate => candidate.id === id)
@@ -555,11 +566,12 @@ export function createModelRuntime({
     const token = {}
     latestTests.set(id, token)
     const generation = egressGeneration
-    const selectedEffort = effort === undefined || effort === '' ? DEFAULT_LEVEL : effort
+    const selectedEffort = automatic ? (effortsFor(entry)?.[0]?.id ?? DEFAULT_LEVEL)
+      : (effort === undefined || effort === '' ? DEFAULT_LEVEL : effort)
     const linkedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal
     const persist = row => {
       if (disposed || linkedSignal.aborted || latestTests.get(id) !== token || generation !== egressGeneration) return false
-      availability.edit(value => ({ ...value, manualResults: { ...value.manualResults, [id]: row } }))
+      availability.edit(value => ({ ...value, manualResults: { ...value.manualResults, [id]: { ...row, source: automatic ? 'auto' : 'manual' } } }))
       availability.flush()
       emitTopology()
       return !availability.writeFailed
@@ -569,24 +581,71 @@ export function createModelRuntime({
         provider: ROUTE_MAIN, model: entry.id,
         messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
         reasoningEffort: selectedEffort, sessionId: 'bench:' + entry.id + ':' + selectedEffort,
+        ...(automatic && entry.reasoning !== true ? { maxTokens: 512 } : {}),
         signal: testSignal,
       }, entry, state()), { signal: linkedSignal })
       if (linkedSignal.aborted || disposed) throw new UpstreamError('Text test cancelled', CODE.aborted)
       if (generation !== egressGeneration) throw new UpstreamError('Network egress changed during the text test; please test again', CODE.aborted)
-      const persisted = persist({ state: STATE.available, source: 'manual', at: Date.now(), ttftMs: measured.ttftMs, latencyMs: measured.totalMs })
+      const persisted = persist({ state: STATE.available, at: Date.now(), ttftMs: measured.ttftMs, latencyMs: measured.totalMs })
       return { model: entry.id, effort: selectedEffort, ok: true, ...measured, persisted }
     } catch (error) {
       // Cancellation is a user action, not a fresh availability verdict. Other failures
       // remain unknown instead of silently banning a paid/region-gated route.
-      if (error?.code !== CODE.aborted) persist({ state: STATE.unknown, source: 'manual', at: Date.now(), detail: String(error?.message ?? error).slice(0, 200) })
+      if (error?.code !== CODE.aborted) {
+        const failure = freeModelCheckLane(entry) === null ? STATE.unknown : (checkFailureStates[error?.code] ?? STATE.unknown)
+        persist({ state: failure, at: Date.now(), detail: String(error?.message ?? error).slice(0, 200) })
+      }
       throw error
     } finally {
       if (latestTests.get(id) === token) latestTests.delete(id)
     }
   }
 
+  let checkingFreeModels = false
+  async function checkFreeModelAvailability({ signal } = {}) {
+    const linkedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal
+    const generation = egressGeneration
+    const stopped = () => linkedSignal.aborted || generation !== egressGeneration ||
+      settings.get().enabled === false || !(settings.get().availabilityCheckMinutes > 0)
+    if (checkingFreeModels || stopped()) return
+    checkingFreeModels = true
+    const blocked = new Set()
+    const canCheck = (entry, lane) => !blocked.has(lane) && !latestTests.has(entry.id) &&
+      (lane !== 'anonymous' || laneGate().ok)
+    try {
+      let checked = false
+      for (const entry of catalog) {
+        if (stopped()) break
+        const lane = freeModelCheckLane(entry)
+        if (lane === null || !canCheck(entry, lane)) continue
+        if (checked) await waitForAvailabilityCheck(linkedSignal)
+        if (stopped()) break
+        if (!canCheck(entry, lane)) continue
+        checked = true
+        try {
+          await testModel(entry.id, undefined, { signal: linkedSignal, automatic: true })
+          if (lane === 'anonymous' && (laneRow()?.state === 'quota' || laneRow()?.state === 'locked')) {
+            noteFreeLaneOutcome({ entry, ok: true })
+          }
+        } catch (error) {
+          if (stopped()) break
+          if (error?.code === CODE.quota || error?.code === CODE.exhausted || error?.code === CODE.laneLocked) {
+            blocked.add(lane)
+            // Streaming normally records the OpenCode breaker before it throws.
+            // A refusal may also arrive during the text test's response handling.
+            if (lane === 'anonymous' && laneGate().ok) noteFreeLaneOutcome({ entry, error })
+          }
+        }
+      }
+    } catch (error) {
+      if (!linkedSignal.aborted) throw error
+    } finally {
+      checkingFreeModels = false
+    }
+  }
+
   return {
-    testModel, state, adapter, refreshCatalog, refreshSealedLane, refreshAvailability, watchEgress, fetchListing,
+    testModel, checkFreeModelAvailability, state, adapter, refreshCatalog, refreshSealedLane, refreshAvailability, watchEgress, fetchListing,
     laneGate, clearLaneBreaker,
     complete: createForwardCompletion({
       adapter, signal: lifetime.signal,
@@ -643,10 +702,15 @@ export function computeMembership(catalog, availabilitySnapshot, settings, visib
   if (refusedAll) usable = catalog
   const main = []
   const region = []
+  const laneState = availabilitySnapshot?.lane?.state
+  const anonymousBlocked = laneState === 'quota' || laneState === 'locked'
   for (const entry of usable) {
     if (entry.needsReauth === true) continue
     if (isModelHidden(entry, settings, visibilityIndex)) continue
     const verdict = verdictOf(entry)
+    const lane = freeModelCheckLane(entry)
+    if (settings?.onlyAvailableFreeModels === true && lane !== null &&
+      (verdict !== STATE.available || (lane === 'anonymous' && anonymousBlocked))) continue
     if (verdict !== STATE.regionBlocked) main.push(entry.id)
     else if (expose) region.push(entry.id)
   }

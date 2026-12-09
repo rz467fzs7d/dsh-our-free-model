@@ -629,8 +629,7 @@ export function apply(ctx, config) {
   // Advertise a probe endpoint for the in-app "detect models" button. It offers
   // what the picker itself advertises — a model the gateway refuses to route at
   // all must not be addable to a profile just because it still appears in the
-  // upstream listing. Automatic availability probing is disabled by owner
-  // policy, so discovery refreshes the listing only.
+  // upstream listing. Discovery refreshes the listing without running inference.
   ctx.llm.registerModelDiscovery?.(ctx.fiber?.entry?.options?.id ?? name, async () => {
     await refreshCatalog({ probe: false, force: true })
     const advertised = new Set(Object.values(state().membership).flat())
@@ -652,7 +651,7 @@ export function apply(ctx, config) {
   /**
    * A freshly started outlet needs a moment before its nodes carry traffic: the
    * first read comes back empty. Retry a few times so the settings page gets a
-   * reading; no availability probe is fired here (automatic probing is off).
+   * reading. Inference checks use their own schedule.
    */
   async function settleOutletWatch() {
     let lastError
@@ -1308,6 +1307,7 @@ export function apply(ctx, config) {
     extensions, nativeCandidate: nativeCandidateReady,
     bunAvailable,
     onVisibilityChanged: emitTopology,
+    onAvailabilityIntervalChanged: scheduleAvailabilityCheck,
     pool: fetchPoolSnapshot,
     eacAuth,
     picks,
@@ -1836,10 +1836,7 @@ export function apply(ctx, config) {
   if (!managed) {
     every(() => { void feed.poll() }, () => positiveOr(settings.get().feedPollMinutes, 30, 5) * 60_000)
   }
-  // Automatic availability probing is disabled by owner policy. This loop only
-  // refreshes the listing and reads the egress; the interval keeps its setting
-  // name for upgrade compatibility. `/reprobe` is the only path that still asks
-  // for a probe, and it is driven by a manual button.
+  // The listing cadence is independent of the opt-in inference checks.
   every(() => {
     void (async () => {
       await watchEgress()
@@ -1848,6 +1845,41 @@ export function apply(ctx, config) {
       await refreshCatalog({ probe: false, throttleListing: true })
     })().catch(error => logger.warn?.(`our-free-model: periodic refresh failed (${error?.message ?? error})`))
   }, () => positiveOr(settings.get().probeIntervalMinutes, 15, 1) * 60_000)
+
+  let availabilityTimer
+  let activeAvailabilityCheck
+  function scheduleAvailabilityCheck() {
+    clearTimeout(availabilityTimer)
+    availabilityTimer = undefined
+    const current = settings.get()
+    const minutes = freeAvailabilityInterval(current.availabilityCheckMinutes)
+    if (disposed || current.enabled === false || minutes === 0) {
+      activeAvailabilityCheck?.abort()
+      return
+    }
+    const timer = setTimeout(async () => {
+      const controller = new AbortController()
+      activeAvailabilityCheck = controller
+      try {
+        await modelRuntime.checkFreeModelAvailability({ signal: controller.signal })
+      } catch (error) {
+        logger.warn?.(`our-free-model: availability check failed (${error?.message ?? error})`)
+      } finally {
+        if (activeAvailabilityCheck === controller) activeAvailabilityCheck = undefined
+        if (availabilityTimer === timer) scheduleAvailabilityCheck()
+      }
+    }, minutes * 60_000)
+    timer.unref?.()
+    availabilityTimer = timer
+  }
+  ctx.effect(() => {
+    scheduleAvailabilityCheck()
+    return () => {
+      clearTimeout(availabilityTimer)
+      availabilityTimer = undefined
+      activeAvailabilityCheck?.abort()
+    }
+  }, 'our-free-model: free availability checks')
   // A failing egress watch means the network is down, which is worth one line —
   // and only the first of a streak, or a dead link would write every two minutes
   // until the next restart. A success resets the flag for the next outage.
@@ -1950,6 +1982,8 @@ function sanitizeSettings(patch, current) {
     next[key] = Number.isFinite(value) && value > 0 ? Math.trunc(value) : (Number(current[key]) || fallback)
   }
   positive('probeIntervalMinutes', 15)
+  next.availabilityCheckMinutes = freeAvailabilityInterval(next.availabilityCheckMinutes, current.availabilityCheckMinutes)
+  next.onlyAvailableFreeModels = next.onlyAvailableFreeModels === true
   positive('feedPollMinutes', 30)
   positive('defaultMaxTokens', 32768)
   if (next.updateCheckHours !== undefined) {
@@ -1983,6 +2017,13 @@ function sanitizeSettings(patch, current) {
     next.freeLane = { ...merged, proxies, proxyUrl, maxTries: tries }
   }
   return next
+}
+
+function freeAvailabilityInterval(value, fallback = 0) {
+  const minutes = Number(value)
+  if (minutes === 0) return 0
+  if (Number.isFinite(minutes) && minutes > 0) return Math.min(1440, Math.max(5, Math.trunc(minutes)))
+  return Number.isFinite(fallback) && fallback > 0 ? freeAvailabilityInterval(fallback) : 0
 }
 
 /**
@@ -2432,7 +2473,7 @@ export function createApiRoutes(deps) {
         const patch = await readJson(req)
         const visibility = validateModelVisibility(patch)
         const current = deps.settings.get()
-        const next = sanitizeSettings({ ...current, ...pick(patch, ['enabled', 'exposeRegionModels', 'probeIntervalMinutes', 'defaultMaxTokens', 'announcementAck', 'feedUrl', 'feedPollMinutes', 'notifyOs', 'updateCheckHours', 'autoReloadWatch', 'freeLane', 'developerPlugins', 'autoUpdateExtensions']), ...visibility }, current)
+        const next = sanitizeSettings({ ...current, ...pick(patch, ['enabled', 'exposeRegionModels', 'probeIntervalMinutes', 'availabilityCheckMinutes', 'onlyAvailableFreeModels', 'defaultMaxTokens', 'announcementAck', 'feedUrl', 'feedPollMinutes', 'notifyOs', 'updateCheckHours', 'autoReloadWatch', 'freeLane', 'developerPlugins', 'autoUpdateExtensions']), ...visibility }, current)
         if (next.autoReloadWatch === true && deps.update.status().hotReloadAvailable === false) next.autoReloadWatch = false
         if (patch.forward !== undefined) {
           const forward = { ...(current.forward ?? {}), ...pick(patch.forward, ['enabled', 'host', 'port']) }
@@ -2491,14 +2532,15 @@ export function createApiRoutes(deps) {
           return send(500, { error: 'could not persist settings' })
         }
         if (next.updateCheckHours !== current.updateCheckHours) deps.update?.reschedule?.()
-        if (Object.keys(visibility).length > 0) deps.onVisibilityChanged?.()
+        if (Object.keys(visibility).length > 0 || next.onlyAvailableFreeModels !== current.onlyAvailableFreeModels) deps.onVisibilityChanged?.()
+        if (next.availabilityCheckMinutes !== current.availabilityCheckMinutes || next.enabled !== current.enabled) deps.onAvailabilityIntervalChanged?.()
         await deps.syncForward()
         await deps.syncRelay()
         await deps.syncEgress()
         return send(200, { ok: true, settings: publicSettings(deps.settings.get(), deps.forwardInfo(), deps.egressInfo()) })
       }
       if (method === 'POST' && routePath === '/refresh') {
-        // A listing refresh must not turn into a probe round; only /reprobe does.
+        // A listing refresh must not spend inference quota.
         const { sources } = await deps.refreshCatalog({ probe: false, force: true, report: true }) ?? {}
         return send(200, { ok: true, ...buildSummary(deps), sources })
       }
@@ -3025,6 +3067,8 @@ function publicSettings(settings, forwardInfo, egressInfo) {
     enabled: settings.enabled !== false,
     exposeRegionModels: settings.exposeRegionModels !== false,
     probeIntervalMinutes: settings.probeIntervalMinutes ?? 15,
+    availabilityCheckMinutes: freeAvailabilityInterval(settings.availabilityCheckMinutes),
+    onlyAvailableFreeModels: settings.onlyAvailableFreeModels === true,
     defaultMaxTokens: settings.defaultMaxTokens ?? 32768,
     announcementAck: settings.announcementAck ?? '',
     feedUrl: typeof settings.feedUrl === 'string' ? settings.feedUrl : '',

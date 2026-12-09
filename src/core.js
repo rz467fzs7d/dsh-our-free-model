@@ -188,6 +188,7 @@ function foldForwardOutcome(outcome, chunk) {
 // src/core/runtime.js
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { FreeModelAdapter, ROUTE_MAIN as ROUTE_MAIN2, ROUTE_REGION as ROUTE_REGION2, accountChannelCatalog } from "./adapter.js";
 import { buildCatalog, buildEacCatalog, buildKiloCatalog, catalogFamilyKeys, freeListingRows, isEacEntry, isKiloEntry, parseListing, reviveKiloCatalog } from "./catalog.js";
 import { buildAggregateCatalog, isAggregateEntry } from "./aggregate.js";
@@ -196,7 +197,7 @@ import { JsonStore, SETTINGS_INITIAL, STATS_INITIAL, STATS_VERSION, buildModelVi
 import { STATE, detectEgress, probeCatalog } from "./probe.js";
 import { CODE, UpstreamError, getJson } from "./http.js";
 import { runModelTest, modelAvailability } from "./model-test.js";
-import { DEFAULT_LEVEL } from "./effort.js";
+import { DEFAULT_LEVEL, effortsFor as effortsFor2 } from "./effort.js";
 import { fetchSealedListing } from "./eac.js";
 import { fetchKiloListing } from "./kilo.js";
 import { sessionForConversation } from "./upstream.js";
@@ -209,6 +210,17 @@ var FALLBACK_CATALOG = buildCatalog([
   "nemotron-3.5-super-vl-free",
   "flint-40b-free"
 ]);
+function freeModelCheckLane(entry) {
+  if (!entry.channel) return "anonymous";
+  if (isKiloEntry(entry) || entry.channel === "extension" && entry.extensionId === "kilo-free") return "kilo";
+  return null;
+}
+var checkFailureStates = {
+  [CODE.quota]: STATE.throttled,
+  [CODE.exhausted]: STATE.throttled,
+  [CODE.region]: STATE.regionBlocked,
+  [CODE.laneLocked]: STATE.unavailable
+};
 var LANE_QUOTA_DEFAULT_MS = 6 * 60 * 60 * 1e3;
 var LANE_QUOTA_MAX_MS = 30 * 60 * 1e3;
 function laneWindowFor(retryAfterMs) {
@@ -262,7 +274,8 @@ function createModelRuntime({
   },
   subscriptionRuntime,
   accountChannelRuntime,
-  extensionRuntime = null
+  extensionRuntime = null,
+  waitForAvailabilityCheck = (signal) => delay(5e3, void 0, { signal, ref: false })
 }) {
   let catalog = materializeCatalog(catalogStore.get().entries ?? []);
   let sealedCatalog = sealedCredential() === null ? [] : buildEacCatalog(
@@ -384,7 +397,7 @@ function createModelRuntime({
       return;
     }
     const code = error?.code;
-    if (code === CODE.quota) {
+    if (code === CODE.quota || code === CODE.exhausted) {
       const retryAt = Date.now() + laneWindowFor(error?.providerRetryAfterMs);
       setLaneState("quota", { retryAt, message: String(error?.message ?? "free usage limit reached").slice(0, 300) });
       recordPassiveResult(entry.id, STATE.throttled);
@@ -420,8 +433,7 @@ function createModelRuntime({
     onRegionBlocked: (modelId) => {
       if (!disposed) recordPassiveResult(modelId, STATE.regionBlocked);
     }
-    // Automatic probing is disabled by owner policy: a region refusal from a
-    // real turn stays a turn failure and never fires a background probe.
+    // A real turn records its own verdict without starting a check round.
   });
   let catalogRefresh = null;
   let catalogRefreshForced = false;
@@ -635,7 +647,7 @@ function createModelRuntime({
     return true;
   }
   const latestTests = /* @__PURE__ */ new Map();
-  async function testModel(id, effort = DEFAULT_LEVEL, { signal } = {}) {
+  async function testModel(id, effort = DEFAULT_LEVEL, { signal, automatic = false } = {}) {
     if (disposed) throw new UpstreamError("Model runtime stopped", CODE.aborted);
     if (settings.get().enabled === false) throw new UpstreamError("Inference is paused", CODE.client);
     const entry = catalog.find((candidate) => candidate.id === id);
@@ -643,11 +655,11 @@ function createModelRuntime({
     const token = {};
     latestTests.set(id, token);
     const generation = egressGeneration;
-    const selectedEffort = effort === void 0 || effort === "" ? DEFAULT_LEVEL : effort;
+    const selectedEffort = automatic ? effortsFor2(entry)?.[0]?.id ?? DEFAULT_LEVEL : effort === void 0 || effort === "" ? DEFAULT_LEVEL : effort;
     const linkedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
     const persist = (row) => {
       if (disposed || linkedSignal.aborted || latestTests.get(id) !== token || generation !== egressGeneration) return false;
-      availability.edit((value) => ({ ...value, manualResults: { ...value.manualResults, [id]: row } }));
+      availability.edit((value) => ({ ...value, manualResults: { ...value.manualResults, [id]: { ...row, source: automatic ? "auto" : "manual" } } }));
       availability.flush();
       emitTopology();
       return !availability.writeFailed;
@@ -659,21 +671,64 @@ function createModelRuntime({
         messages: [{ role: "user", content: "Reply with exactly: OK" }],
         reasoningEffort: selectedEffort,
         sessionId: "bench:" + entry.id + ":" + selectedEffort,
+        ...automatic && entry.reasoning !== true ? { maxTokens: 512 } : {},
         signal: testSignal
       }, entry, state()), { signal: linkedSignal });
       if (linkedSignal.aborted || disposed) throw new UpstreamError("Text test cancelled", CODE.aborted);
       if (generation !== egressGeneration) throw new UpstreamError("Network egress changed during the text test; please test again", CODE.aborted);
-      const persisted = persist({ state: STATE.available, source: "manual", at: Date.now(), ttftMs: measured.ttftMs, latencyMs: measured.totalMs });
+      const persisted = persist({ state: STATE.available, at: Date.now(), ttftMs: measured.ttftMs, latencyMs: measured.totalMs });
       return { model: entry.id, effort: selectedEffort, ok: true, ...measured, persisted };
     } catch (error) {
-      if (error?.code !== CODE.aborted) persist({ state: STATE.unknown, source: "manual", at: Date.now(), detail: String(error?.message ?? error).slice(0, 200) });
+      if (error?.code !== CODE.aborted) {
+        const failure = freeModelCheckLane(entry) === null ? STATE.unknown : checkFailureStates[error?.code] ?? STATE.unknown;
+        persist({ state: failure, at: Date.now(), detail: String(error?.message ?? error).slice(0, 200) });
+      }
       throw error;
     } finally {
       if (latestTests.get(id) === token) latestTests.delete(id);
     }
   }
+  let checkingFreeModels = false;
+  async function checkFreeModelAvailability({ signal } = {}) {
+    const linkedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+    const generation = egressGeneration;
+    const stopped = () => linkedSignal.aborted || generation !== egressGeneration || settings.get().enabled === false || !(settings.get().availabilityCheckMinutes > 0);
+    if (checkingFreeModels || stopped()) return;
+    checkingFreeModels = true;
+    const blocked = /* @__PURE__ */ new Set();
+    const canCheck = (entry, lane) => !blocked.has(lane) && !latestTests.has(entry.id) && (lane !== "anonymous" || laneGate().ok);
+    try {
+      let checked = false;
+      for (const entry of catalog) {
+        if (stopped()) break;
+        const lane = freeModelCheckLane(entry);
+        if (lane === null || !canCheck(entry, lane)) continue;
+        if (checked) await waitForAvailabilityCheck(linkedSignal);
+        if (stopped()) break;
+        if (!canCheck(entry, lane)) continue;
+        checked = true;
+        try {
+          await testModel(entry.id, void 0, { signal: linkedSignal, automatic: true });
+          if (lane === "anonymous" && (laneRow()?.state === "quota" || laneRow()?.state === "locked")) {
+            noteFreeLaneOutcome({ entry, ok: true });
+          }
+        } catch (error) {
+          if (stopped()) break;
+          if (error?.code === CODE.quota || error?.code === CODE.exhausted || error?.code === CODE.laneLocked) {
+            blocked.add(lane);
+            if (lane === "anonymous" && laneGate().ok) noteFreeLaneOutcome({ entry, error });
+          }
+        }
+      }
+    } catch (error) {
+      if (!linkedSignal.aborted) throw error;
+    } finally {
+      checkingFreeModels = false;
+    }
+  }
   return {
     testModel,
+    checkFreeModelAvailability,
     state,
     adapter,
     refreshCatalog,
@@ -751,10 +806,14 @@ function computeMembership(catalog, availabilitySnapshot, settings, visibility) 
   if (refusedAll) usable = catalog;
   const main = [];
   const region = [];
+  const laneState = availabilitySnapshot?.lane?.state;
+  const anonymousBlocked = laneState === "quota" || laneState === "locked";
   for (const entry of usable) {
     if (entry.needsReauth === true) continue;
     if (isModelHidden(entry, settings, visibilityIndex)) continue;
     const verdict = verdictOf(entry);
+    const lane = freeModelCheckLane(entry);
+    if (settings?.onlyAvailableFreeModels === true && lane !== null && (verdict !== STATE.available || lane === "anonymous" && anonymousBlocked)) continue;
     if (verdict !== STATE.regionBlocked) main.push(entry.id);
     else if (expose) region.push(entry.id);
   }

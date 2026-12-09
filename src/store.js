@@ -193,6 +193,8 @@ export const SETTINGS_INITIAL = {
    *  probe requests. Since 2.8.1 this cadence also cannot re-fetch the listing
    *  more often than once a listing window (see src/core/runtime.js). */
   probeIntervalMinutes: 15,
+  availabilityCheckMinutes: 0,
+  onlyAvailableFreeModels: false,
   /**
    * The OpenCode lane's own exit pool (issue #708's method).
    *
