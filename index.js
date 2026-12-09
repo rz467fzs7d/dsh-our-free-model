@@ -60,7 +60,7 @@ import { addSavings, describeSavingsTotal, emptySavings, saverConfig, savingsPer
 import { CAVEMAN_LEVELS, PONYTAIL_LEVELS } from './src/token-saver.js'
 import { probeHeadroom } from './src/token-saver/headroom.js'
 import { OPTIMIZATIONS } from './src/local-optimize.js'
-import { createModelRuntime, createRuntimeStores } from './src/core.js'
+import { createModelRuntime, createRuntimeStores, freeModelCheckLane } from './src/core.js'
 import { createSubscriptions } from './src/subscriptions.js'
 import { createSubscriptionRuntime } from './src/subscription-completion.js'
 import { isSubscriptionEntry } from './src/subscription-adapter.js'
@@ -3160,7 +3160,10 @@ function buildSummary(deps) {
       hiddenByLane: isModelHiddenByLane(entry, state.visibility),
       hiddenByAllowlist: isModelHiddenByAllowlist(entry, state.visibility),
       visibilityLane: visibilityLaneOf(entry),
-      ...modelAvailability(entry.id, snapshot, unprobed(entry), { bunAvailable: bunReady }),
+      ...modelAvailability(entry.id, snapshot, unprobed(entry), {
+        bunAvailable: bunReady,
+        strict: state.settings.onlyAvailableFreeModels === true && freeModelCheckLane(entry) !== null,
+      }),
       // What each rung of the effort menu will really put on the wire for this
       // model, so the page never shows a 32K "output ceiling" beside a call that
       // was cut off at 8K. A model with no effort menu has no ladder to show;

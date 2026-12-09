@@ -388,11 +388,34 @@ function createModelRuntime({
     }));
     availability.flush();
   }
+  let lastSampleStartedAt = 0;
+  function beginSample() {
+    lastSampleStartedAt = Math.max(Date.now(), lastSampleStartedAt + 1);
+    return lastSampleStartedAt;
+  }
+  function observeModelTurn(entry) {
+    if (!entry || freeModelCheckLane(entry) === null || settings.get().enabled === false) return;
+    const startedAt = beginSample();
+    const generation = egressGeneration;
+    return (failure) => {
+      if (disposed || generation !== egressGeneration || (availability.get().turnResults?.[entry.id]?.startedAt ?? 0) > startedAt) return;
+      const state2 = failure ? checkFailureStates[failure.code] ?? STATE.unknown : STATE.available;
+      availability.edit((value) => ({
+        ...value,
+        turnResults: {
+          ...value.turnResults,
+          [entry.id]: { state: state2, startedAt, at: Date.now(), ...failure ? { detail: String(failure.message ?? failure.code).slice(0, 200) } : {} }
+        }
+      }));
+      availability.flush();
+      if (settings.get().onlyAvailableFreeModels === true) emitTopology();
+    };
+  }
   function noteFreeLaneOutcome({ entry, ok, error } = {}) {
     if (disposed || !entry || entry.channel) return;
     if (ok === true) {
       const lane = laneRow();
-      if (lane && lane.state !== "ok") setLaneState("ok");
+      if (lane && lane.state !== "ok" && laneGate().ok) setLaneState("ok");
       recordPassiveResult(entry.id, STATE.available);
       return;
     }
@@ -430,6 +453,7 @@ function createModelRuntime({
     warn: (message) => logger.warn?.(message) ?? logger.log?.(message),
     freeLaneGate: laneGate,
     onFreeLaneOutcome: noteFreeLaneOutcome,
+    observeModelTurn,
     onRegionBlocked: (modelId) => {
       if (!disposed) recordPassiveResult(modelId, STATE.regionBlocked);
     }
@@ -637,6 +661,7 @@ function createModelRuntime({
         at: 0,
         results: expire(value.results),
         manualResults: expire(value.manualResults),
+        turnResults: expire(value.turnResults),
         lane: { state: "ok", at: Date.now() }
       }));
       availability.flush();
@@ -654,12 +679,13 @@ function createModelRuntime({
     if (!entry) throw new UpstreamError('Unknown model "' + id + '"', CODE.client, { status: 404 });
     const token = {};
     latestTests.set(id, token);
+    const startedAt = beginSample();
     const generation = egressGeneration;
     const selectedEffort = automatic ? effortsFor2(entry)?.[0]?.id ?? DEFAULT_LEVEL : effort === void 0 || effort === "" ? DEFAULT_LEVEL : effort;
     const linkedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
     const persist = (row) => {
       if (disposed || linkedSignal.aborted || latestTests.get(id) !== token || generation !== egressGeneration) return false;
-      availability.edit((value) => ({ ...value, manualResults: { ...value.manualResults, [id]: { ...row, source: automatic ? "auto" : "manual" } } }));
+      availability.edit((value) => ({ ...value, manualResults: { ...value.manualResults, [id]: { ...row, startedAt, source: automatic ? "auto" : "manual" } } }));
       availability.flush();
       emitTopology();
       return !availability.writeFailed;
@@ -668,6 +694,7 @@ function createModelRuntime({
       const measured = await runModelTest((testSignal) => adapter.stream({
         provider: ROUTE_MAIN2,
         model: entry.id,
+        availabilityTest: true,
         messages: [{ role: "user", content: "Reply with exactly: OK" }],
         reasoningEffort: selectedEffort,
         sessionId: "bench:" + entry.id + ":" + selectedEffort,
@@ -799,7 +826,8 @@ function materializeCatalog(ids) {
 function computeMembership(catalog, availabilitySnapshot, settings, visibility) {
   const visibilityIndex = visibility ?? buildModelVisibility(settings, catalogFamilyKeys(catalog));
   const expose = settings?.exposeRegionModels !== false;
-  const verdictOf = (entry) => modelAvailability(entry.id, availabilitySnapshot, Boolean(entry.channel)).availability;
+  const strict = (entry) => settings?.onlyAvailableFreeModels === true && freeModelCheckLane(entry) !== null;
+  const verdictOf = (entry) => modelAvailability(entry.id, availabilitySnapshot, Boolean(entry.channel), { strict: strict(entry) }).availability;
   const probeable = catalog.filter((entry) => !entry.channel);
   const refusedAll = probeable.length > 0 && probeable.every((entry) => verdictOf(entry) === STATE.unavailable);
   let usable = catalog.filter((entry) => verdictOf(entry) !== STATE.unavailable);
@@ -941,6 +969,7 @@ export {
   createModelRuntime,
   createRuntimeStores,
   foldForwardOutcome,
+  freeModelCheckLane,
   fromOpenAiMessages,
   publicModelRows,
   routableModelIds

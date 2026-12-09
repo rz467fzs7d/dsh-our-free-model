@@ -23,6 +23,11 @@ assert.deepEqual(selected({}, options), [otherExtension.id, eac.id], 'untested f
 assert.deepEqual(selected({ manualResults: results }, options), [free.id, kilo.id, otherExtension.id, eac.id])
 assert.deepEqual(selected({ manualResults: results, lane: { state: 'quota', at: 200 } }, options), [kilo.id, otherExtension.id, eac.id], 'shared quota removes even previously verified anonymous models')
 assert.deepEqual(selected({ manualResults: { ...results, [free.id]: { ...available, stale: true } } }, options), [kilo.id, otherExtension.id, eac.id], 'proof from another exit is stale')
+assert.deepEqual(selected({ results: { [free.id]: available } }, options), [otherExtension.id, eac.id], 'reachability alone cannot certify a model')
+const lateSample = { startedAt: 100, at: 300, state: 'available' }
+const newerFailure = { startedAt: 200, at: 250, state: 'unknown', detail: 'server error' }
+assert.deepEqual(selected({ manualResults: { [free.id]: lateSample }, turnResults: { [free.id]: newerFailure } }, options), [otherExtension.id, eac.id], 'an older test finishing late cannot undo a newer failure')
+assert.deepEqual(selected({ turnResults: { [kiloExtension.id]: { ...lateSample, stale: true } } }, options), [otherExtension.id, eac.id], 'a real turn on an old exit cannot certify a model')
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-free-availability-'))
 const stores = createRuntimeStores({ dataDir: directory })

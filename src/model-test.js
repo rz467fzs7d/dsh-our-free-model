@@ -104,16 +104,23 @@ export async function runModelTest(createStream, { signal, timeoutMs = MODEL_TES
  * executable is looked up live, which is the correct default: the lane may have
  * been started before Bun was installed.
  */
-export function modelAvailability(id, snapshot, listed = false, { bunAvailable } = {}) {
+export function modelAvailability(id, snapshot, listed = false, { bunAvailable, strict = false } = {}) {
   // 旧出口的测量仍保留在磁盘，但不再作为当前出口的可用性判定。
   const probeRow = listed ? undefined : snapshot?.results?.[id]
   const manualRow = snapshot?.manualResults?.[id]
-  const probe = probeRow?.stale === true ? undefined : probeRow
+  // A reachability probe alone cannot certify a complete answer. Strict mode
+  // uses it only for a newer failure and uses terminal turn verdicts separately.
+  const uncertifiedProbe = strict && (probeRow?.source === 'passive' || probeRow?.state === 'available')
+  const probe = probeRow?.stale === true || uncertifiedProbe ? undefined : probeRow
   const manual = manualRow?.stale === true ? undefined : manualRow
   // Compare a probe's request time with the completed manual measurement, so
   // an older in-flight probe cannot supersede it merely by finishing later.
   // Older saved snapshots have only `at`, which retains their previous order.
-  const measured = manual && (!probe || manual.at >= (probe.startedAt ?? probe.at)) ? manual : probe
+  const manualTime = strict ? manual?.startedAt ?? manual?.at : manual?.at
+  const previous = manual && (!probe || manualTime >= (probe.startedAt ?? probe.at)) ? manual : probe
+  const turn = strict ? snapshot?.turnResults?.[id] : undefined
+  const useTurn = turn && turn.stale !== true && (!previous || turn.startedAt >= (previous.startedAt ?? previous.at))
+  const measured = useTurn ? turn : previous
   // A cached "no Bun" sentence describes the machine at the moment of that
   // test, not the model. Once an executable resolves again, replaying it would
   // label every tested card broken even though the transport works: hide the
@@ -121,12 +128,13 @@ export function modelAvailability(id, snapshot, listed = false, { bunAvailable }
   // Genuine model failures keep their detail untouched.
   const bunDetail = typeof measured?.detail === 'string' && measured.detail.startsWith(BUN_MISSING_DETAIL_PREFIX)
   const transportReady = bunDetail && (bunAvailable === undefined ? findBunExecutable() !== undefined : bunAvailable !== false)
+  const failed = strict && measured?.state === 'unknown' && Boolean(measured.detail) && !transportReady
   return {
     availabilitySource: measured === manual && manual ? (measured.source === 'auto' ? 'probe' : 'manual')
-      : measured?.source === 'passive' ? 'passive'
+      : useTurn || measured?.source === 'passive' ? 'passive'
         : listed ? 'listing' : 'probe',
     ...(bunDetail && !transportReady ? { availabilityState: 'transport-unavailable' } : {}),
-    availability: measured?.state ?? 'unknown',
+    availability: failed ? 'unavailable' : measured?.state ?? 'unknown',
     detail: transportReady ? '' : measured?.detail ?? '', probedAt: measured?.at ?? 0,
     ttftMs: measured?.ttftMs, latencyMs: measured?.latencyMs,
   }

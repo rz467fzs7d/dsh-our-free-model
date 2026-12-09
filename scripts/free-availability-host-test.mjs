@@ -32,7 +32,8 @@ assert.deepEqual(writes, [{ onlyAvailableFreeModels: true }, { availabilityCheck
 
 const model = 'mimo-v2.6-flash-free'
 let holdReply
-const upstream = await stubUpstream({ listing: [model], answer: () => ({ body: chatFrames(), wait: holdReply }) })
+let simulatedFailure
+const upstream = await stubUpstream({ listing: [model], answer: () => simulatedFailure ?? { body: chatFrames(), wait: holdReply } })
 let releaseReply
 process.env.OUR_FREE_MODEL_BASE = upstream.base
 process.env.OUR_FREE_MODEL_FREE_TRANSPORT = 'node'
@@ -114,11 +115,57 @@ try {
   await until(() => finished, { what: 'active check cancelled when disabled', timeoutMs: 1000 })
   await inFlight
   assert.deepEqual(await picker(), [model], 'cancellation keeps the last verified model')
+  releaseReply()
+  holdReply = undefined
+
+  const turn = async signal => {
+    for await (const _ of adapter.stream({ model, sessionId: 'availability-test', messages: [{ role: 'user', content: 'ping' }], signal })) {
+      // Consume the actual adapter stream as the DSH host does.
+    }
+  }
+  const finish = reason => chatFrames('partial reply').replace('"finish_reason":"stop"', '"finish_reason":"' + reason + '"')
+  for (const [label, failure] of [
+    ['authentication error', { status: 401, body: JSON.stringify({ error: { message: 'unauthorized' } }) }],
+    ['server error', { status: 503, body: JSON.stringify({ error: { message: 'server unavailable' } }) }],
+    ['disconnect', { socket: true }],
+    ['SSE error', { body: 'data: {"error":{"message":"stream failure"}}\n\n' }],
+    ['empty answer', { body: chatFrames('') }],
+    ['abnormal finish', { body: finish('content_filter') }],
+    ['truncated answer', { body: finish('length') }],
+    ['tool finish without a tool call', { body: finish('tool_calls') }],
+  ]) {
+    simulatedFailure = failure
+    await turn()
+    assert.deepEqual(await picker(), [], label + ' immediately removes the model')
+    const failed = (await call('GET', '/summary')).json.catalog.find(row => row.id === model)
+    assert.equal(failed.availability, 'unavailable', label + ' is distinguished from an untested model')
+    assert.ok(failed.detail, label + ' retains the reason in settings')
+    simulatedFailure = undefined
+    await turn()
+    assert.deepEqual(await picker(), [model], 'a later successful answer restores the model')
+  }
+  await turn(AbortSignal.abort())
+  assert.deepEqual(await picker(), [model], 'user cancellation is not a failure verdict')
+
+  const beforeOverlap = inferenceCalls()
+  holdReply = new Promise(resolve => { releaseReply = resolve })
+  const olderTurn = turn()
+  await until(() => inferenceCalls() === beforeOverlap + 1, { what: 'older gateway turn is in flight' })
+  simulatedFailure = { status: 503, body: JSON.stringify({ error: { message: 'server unavailable' } }) }
+  await turn()
+  assert.deepEqual(await picker(), [])
+  releaseReply()
+  await olderTurn
+  assert.deepEqual(await picker(), [], 'an older turn completing late cannot undo a newer failure')
+  holdReply = undefined
+  simulatedFailure = undefined
+  await turn()
+  assert.deepEqual(await picker(), [model])
   const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'settings.json'), 'utf8'))
   assert.equal(saved.availabilityCheckMinutes, 0)
   assert.equal(saved.probeIntervalMinutes, 11)
   assert.equal(saved.onlyAvailableFreeModels, true)
-  console.log('ok  released settings UI, live settings API, schedule, local inference, and picker readback')
+  console.log('ok  released settings, schedule, strict turn failures, cancellation, and picker recovery')
 } finally {
   releaseReply?.()
   for (const dispose of ctx.__disposers.reverse()) dispose()

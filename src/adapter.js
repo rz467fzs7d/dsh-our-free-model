@@ -486,6 +486,48 @@ export class FreeModelAdapter {
    * @returns the turn's own summary, which only a combo caller reads.
    */
   async * runSingle(options, entry, snapshot, plan = {}) {
+    const observe = options.availabilityTest === true ? undefined : this.deps.observeModelTurn?.(entry)
+    const turn = this.runSingleTurn(options, entry, snapshot, plan)
+    if (!observe) return yield * turn
+
+    let answered = false
+    let toolCall = false
+    let reported = false
+    const report = failure => {
+      if (reported) return
+      reported = true
+      if (options.signal?.aborted === true || failure?.code === CODE.aborted || failure?.laneQuota === true) return
+      observe(failure)
+    }
+    try {
+      while (true) {
+        const row = await turn.next()
+        if (row.done) {
+          report({ code: CODE.empty, message: 'The request ended without a complete answer' })
+          return row.value
+        }
+        const chunk = row.value
+        answered ||= commitsAnswer(chunk)
+        toolCall ||= chunk.type === 'tool-call-delta' || (chunk.type === 'block-end' && chunk.block?.type === 'tool-call')
+        if (chunk.type === 'finish') {
+          const reason = chunk.reason
+          const finished = (reason.kind === 'stop' ? answered : reason.kind === 'tool-calls' && toolCall) && chunk.upstreamFinish === undefined
+          report(finished ? undefined : (reason.failure ?? {
+            code: reason.kind === 'aborted' ? CODE.aborted : (answered ? CODE.server : CODE.empty),
+            message: chunk.upstreamFinish ?? (answered ? reason.kind : 'The model returned no answer'),
+          }))
+        }
+        yield chunk
+      }
+    } catch (error) {
+      report(toFailure(error))
+      throw error
+    } finally {
+      await turn.return()
+    }
+  }
+
+  async * runSingleTurn(options, entry, snapshot, plan) {
     const settings = snapshot.settings ?? {}
     const started = Date.now()
     const turnModel = plan.turnModel ?? baseModelId(options.model)

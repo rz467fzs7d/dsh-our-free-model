@@ -21,7 +21,7 @@ const FALLBACK_CATALOG = buildCatalog([
   'nemotron-3.5-lightning-free', 'nemotron-3.5-super-vl-free', 'flint-40b-free',
 ])
 
-function freeModelCheckLane(entry) {
+export function freeModelCheckLane(entry) {
   if (!entry.channel) return 'anonymous'
   if (isKiloEntry(entry) || (entry.channel === 'extension' && entry.extensionId === 'kilo-free')) return 'kilo'
   return null
@@ -268,13 +268,36 @@ export function createModelRuntime({
     }))
     availability.flush()
   }
+  let lastSampleStartedAt = 0
+  function beginSample() {
+    lastSampleStartedAt = Math.max(Date.now(), lastSampleStartedAt + 1)
+    return lastSampleStartedAt
+  }
+  function observeModelTurn(entry) {
+    if (!entry || freeModelCheckLane(entry) === null || settings.get().enabled === false) return
+    const startedAt = beginSample()
+    const generation = egressGeneration
+    return failure => {
+      if (disposed || generation !== egressGeneration || (availability.get().turnResults?.[entry.id]?.startedAt ?? 0) > startedAt) return
+      const state = failure ? (checkFailureStates[failure.code] ?? STATE.unknown) : STATE.available
+      availability.edit(value => ({
+        ...value,
+        turnResults: {
+          ...value.turnResults,
+          [entry.id]: { state, startedAt, at: Date.now(), ...(failure ? { detail: String(failure.message ?? failure.code).slice(0, 200) } : {}) },
+        },
+      }))
+      availability.flush()
+      if (settings.get().onlyAvailableFreeModels === true) emitTopology()
+    }
+  }
   function noteFreeLaneOutcome({ entry, ok, error } = {}) {
     if (disposed || !entry || entry.channel) return
     if (ok === true) {
       // A real success is the strongest signal the lane is open: clear any
       // breaker and record the model available from live traffic.
       const lane = laneRow()
-      if (lane && lane.state !== 'ok') setLaneState('ok')
+      if (lane && lane.state !== 'ok' && laneGate().ok) setLaneState('ok')
       recordPassiveResult(entry.id, STATE.available)
       return
     }
@@ -311,6 +334,7 @@ export function createModelRuntime({
     warn: message => logger.warn?.(message) ?? logger.log?.(message),
     freeLaneGate: laneGate,
     onFreeLaneOutcome: noteFreeLaneOutcome,
+    observeModelTurn,
     onRegionBlocked: modelId => { if (!disposed) recordPassiveResult(modelId, STATE.regionBlocked) },
     // A real turn records its own verdict without starting a check round.
   })
@@ -544,6 +568,7 @@ export function createModelRuntime({
       availability.edit(value => ({
         ...value, egress: seen, at: 0,
         results: expire(value.results), manualResults: expire(value.manualResults),
+        turnResults: expire(value.turnResults),
         lane: { state: 'ok', at: Date.now() },
       }))
       availability.flush()
@@ -565,13 +590,14 @@ export function createModelRuntime({
     if (!entry) throw new UpstreamError('Unknown model "' + id + '"', CODE.client, { status: 404 })
     const token = {}
     latestTests.set(id, token)
+    const startedAt = beginSample()
     const generation = egressGeneration
     const selectedEffort = automatic ? (effortsFor(entry)?.[0]?.id ?? DEFAULT_LEVEL)
       : (effort === undefined || effort === '' ? DEFAULT_LEVEL : effort)
     const linkedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal
     const persist = row => {
       if (disposed || linkedSignal.aborted || latestTests.get(id) !== token || generation !== egressGeneration) return false
-      availability.edit(value => ({ ...value, manualResults: { ...value.manualResults, [id]: { ...row, source: automatic ? 'auto' : 'manual' } } }))
+      availability.edit(value => ({ ...value, manualResults: { ...value.manualResults, [id]: { ...row, startedAt, source: automatic ? 'auto' : 'manual' } } }))
       availability.flush()
       emitTopology()
       return !availability.writeFailed
@@ -579,6 +605,7 @@ export function createModelRuntime({
     try {
       const measured = await runModelTest(testSignal => adapter.stream({
         provider: ROUTE_MAIN, model: entry.id,
+        availabilityTest: true,
         messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
         reasoningEffort: selectedEffort, sessionId: 'bench:' + entry.id + ':' + selectedEffort,
         ...(automatic && entry.reasoning !== true ? { maxTokens: 512 } : {}),
@@ -695,7 +722,8 @@ function materializeCatalog(ids) {
 export function computeMembership(catalog, availabilitySnapshot, settings, visibility) {
   const visibilityIndex = visibility ?? buildModelVisibility(settings, catalogFamilyKeys(catalog))
   const expose = settings?.exposeRegionModels !== false
-  const verdictOf = entry => modelAvailability(entry.id, availabilitySnapshot, Boolean(entry.channel)).availability
+  const strict = entry => settings?.onlyAvailableFreeModels === true && freeModelCheckLane(entry) !== null
+  const verdictOf = entry => modelAvailability(entry.id, availabilitySnapshot, Boolean(entry.channel), { strict: strict(entry) }).availability
   const probeable = catalog.filter(entry => !entry.channel)
   const refusedAll = probeable.length > 0 && probeable.every(entry => verdictOf(entry) === STATE.unavailable)
   let usable = catalog.filter(entry => verdictOf(entry) !== STATE.unavailable)
