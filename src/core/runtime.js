@@ -589,8 +589,8 @@ export function createModelRuntime({
       const persisted = persist({ state: STATE.available, at: Date.now(), ttftMs: measured.ttftMs, latencyMs: measured.totalMs })
       return { model: entry.id, effort: selectedEffort, ok: true, ...measured, persisted }
     } catch (error) {
-      // Cancellation is a user action, not a fresh availability verdict. Other failures
-      // remain unknown instead of silently banning a paid/region-gated route.
+      // Cancellation leaves the last verdict intact. Only the free lanes give
+      // these errors a picker-specific interpretation.
       if (error?.code !== CODE.aborted) {
         const failure = freeModelCheckLane(entry) === null ? STATE.unknown : (checkFailureStates[error?.code] ?? STATE.unknown)
         persist({ state: failure, at: Date.now(), detail: String(error?.message ?? error).slice(0, 200) })

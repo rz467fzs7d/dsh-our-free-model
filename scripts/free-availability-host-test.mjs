@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { callRoute, fakeContext, stubUpstream, until } from './lib/fake-kernel.mjs'
+import { callRoute, chatFrames, fakeContext, stubUpstream, until } from './lib/fake-kernel.mjs'
 
 let record
 const react = {
@@ -31,7 +31,9 @@ nodes.filter(node => node.children.includes(t('forward.apply'))).at(-1).props.on
 assert.deepEqual(writes, [{ onlyAvailableFreeModels: true }, { availabilityCheckMinutes: 17 }])
 
 const model = 'mimo-v2.6-flash-free'
-const upstream = await stubUpstream({ listing: [model] })
+let holdReply
+const upstream = await stubUpstream({ listing: [model], answer: () => ({ body: chatFrames(), wait: holdReply }) })
+let releaseReply
 process.env.OUR_FREE_MODEL_BASE = upstream.base
 process.env.OUR_FREE_MODEL_FREE_TRANSPORT = 'node'
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-free-availability-host-'))
@@ -42,15 +44,15 @@ fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({
   distribution: 'managed', combos: [], streamRecovery: { enabled: false },
 }))
 
-// Capture the distinctive 17-minute timer while letting startup, HTTP and the
-// other timers run normally. Fire it by hand instead of shortening the setting.
+// Capture the two test periods while letting startup, HTTP and the other timers
+// run normally. Fire each by hand instead of shortening its setting.
 const scheduled = new Map()
-const observedPeriod = 17 * 60_000
+const observedPeriods = new Set([17 * 60_000, 23 * 60_000])
 const nativeSetTimeout = globalThis.setTimeout
 const nativeClearTimeout = globalThis.clearTimeout
 globalThis.setTimeout = (fn, period, ...args) => {
   const timer = nativeSetTimeout(fn, period, ...args)
-  if (period === observedPeriod) scheduled.set(timer, fn)
+  if (observedPeriods.has(period)) scheduled.set(timer, fn)
   return timer
 }
 globalThis.clearTimeout = timer => {
@@ -84,24 +86,41 @@ try {
   assert.deepEqual(await picker(), [])
   assert.equal(scheduled.size, 1)
 
-  const [[timer, run]] = scheduled
-  clearTimeout(timer)
-  await run()
-  assert.equal(upstream.requests.filter(request => request.body.model === model).length, 1)
+  const runNext = () => {
+    const [[timer, run]] = scheduled
+    clearTimeout(timer)
+    return run()
+  }
+  const inferenceCalls = () => upstream.requests.filter(request => request.body.model === model).length
+  await runNext()
+  assert.equal(inferenceCalls(), 1)
   assert.deepEqual(await picker(), [model])
   const summary = await call('GET', '/summary')
   const verified = summary.json.catalog.find(row => row.id === model)
   assert.equal(verified.availability, 'available')
   assert.equal(verified.availabilitySource, 'probe')
   assert.equal(scheduled.size, 1, 'a completed round schedules the next one')
+
+  holdReply = new Promise(resolve => { releaseReply = resolve })
+  let finished = false
+  const inFlight = runNext().finally(() => { finished = true })
+  await until(() => inferenceCalls() === 2, { what: 'held inference' })
+  assert.equal((await call('POST', '/settings', { availabilityCheckMinutes: 23 })).status, 200)
+  await runNext()
+  assert.equal(inferenceCalls(), 2, 'a changed frequency cannot overlap an active round')
+  assert.equal(finished, false)
   assert.equal((await call('POST', '/settings', { availabilityCheckMinutes: 0 })).status, 200)
   assert.equal(scheduled.size, 0, 'disabling the timer clears its next run')
+  await until(() => finished, { what: 'active check cancelled when disabled', timeoutMs: 1000 })
+  await inFlight
+  assert.deepEqual(await picker(), [model], 'cancellation keeps the last verified model')
   const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'settings.json'), 'utf8'))
   assert.equal(saved.availabilityCheckMinutes, 0)
   assert.equal(saved.probeIntervalMinutes, 11)
   assert.equal(saved.onlyAvailableFreeModels, true)
   console.log('ok  released settings UI, live settings API, schedule, local inference, and picker readback')
 } finally {
+  releaseReply?.()
   for (const dispose of ctx.__disposers.reverse()) dispose()
   globalThis.setTimeout = nativeSetTimeout
   globalThis.clearTimeout = nativeClearTimeout

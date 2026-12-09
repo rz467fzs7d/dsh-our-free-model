@@ -1836,7 +1836,8 @@ export function apply(ctx, config) {
   if (!managed) {
     every(() => { void feed.poll() }, () => positiveOr(settings.get().feedPollMinutes, 30, 5) * 60_000)
   }
-  // The listing cadence is independent of the opt-in inference checks.
+  // Automatic availability probing has its own opt-in schedule.
+  // This loop only refreshes the listing and reads the egress.
   every(() => {
     void (async () => {
       await watchEgress()
@@ -1858,6 +1859,10 @@ export function apply(ctx, config) {
       return
     }
     const timer = setTimeout(async () => {
+      if (activeAvailabilityCheck) {
+        scheduleAvailabilityCheck()
+        return
+      }
       const controller = new AbortController()
       activeAvailabilityCheck = controller
       try {
